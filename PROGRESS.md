@@ -185,37 +185,112 @@ i błędów zablokowany testami; obraz wieloetapowy, nieuprzywilejowany, z łago
 
 ### Etap 0 — Aktualizacja Spring Boot (1a)  ✅
 - ✅ Najnowszy patch 4.1.2 sprawdzony na spring.io; podbity; build i testy zielone
--💤  4.2 po wydaniu GA;
-- ✅ Przewidywanie przed podbiciem: co zmieni się w `./gradlew :flight-planning:dependencies` - zbyt ogólne; brak zapisu stanu przed zmianą — lekcja na etap 4.
+- 💤 4.2 po wydaniu GA, osobnym commitem (bez wersji SNAPSHOT)
+- ✅ Przewidywanie przed podbiciem (`./gradlew :flight-planning:dependencies`) — zbyt ogólne;
+  brak zapisu stanu przed zmianą — lekcja na etap 4
 
 
-### Etap 1 — Graf i Dijkstra w czystej domenie (1a) ⏳
-- ✅ dolne ograniczenie L jako diagnostyka
-- ✅ funkcja kosztu - dystans + c_stop per odcinek, c_stop = V_TAS · Δt_stop, wartości w konfiguracji z zapisanym wyprowadzeniem
-- ⏳ decyzja: kształt wyniku — trasa, brak trasy, start = cel
-- ⏳ Model domenowy węzła, krawędzi i grafu; graf niemutowalny (współdzielony między wątkami)
-- ⏳ Dijkstra na kolejce priorytetowej; bez Springa, bez I/O
+### Etap 1 — Graf i Dijkstra w czystej domenie (1a) 🔄
+
+**Decyzje**
+- ✅ Dolne ograniczenie `L` jako diagnostyka — nie naginamy `L` do danych; brak połączenia
+  = brak trasy
+- ✅ Funkcja kosztu: dystans + `c_stop` doliczane do każdego odcinka (ta sama trasa optymalna
+  co kara za lądowanie pośrednie); `c_stop = V_TAS · Δt_stop`, wartości w konfiguracji
+  z zapisanym wyprowadzeniem
+- ✅ Kształt wyniku: `sealed interface RouteResult` z wariantami `Found` (w tym trasa zerowa)
+  i `Unreachable`. Brak trasy to oczekiwany wynik, nie wyjątek; kompilator wymusza obsługę
+  każdego wariantu. Jawna informacja o trasie zerowej to prezentacja (API), nie trzeci
+  wariant domenowy
+- ✅ Pakiet `routing` — rola w domenie (wyszukiwanie trasy), oddzielnie od `distance`
+  (geodezja) i `web.dto` (kontrakt API)
+- ✅ `NodeId` (record) z `ident` OurAirports — bezpieczeństwo typów, walidacja raz
+  w konstruktorze, bez zmiany wielkości liter (odrzucamy, nie poprawiamy po cichu).
+  Odrzucane: `null`, pusty napis, białe znaki na brzegach (czarna lista: `isWhitespace`
+  + `isSpaceChar`); białe znaki w środku dopuszczone do czasu zbadania danych
+- ✅ `IcaoCode` należy do lotniska (etap 2), nie do routingu
+- ✅ Lotnisko ≠ węzeł grafu — graf nie zależy od danych pogodowych; mapowanie `NodeId` →
+  lotnisko w warstwie aplikacji
+- ✅ Krawędzie skierowane (`DirectedEdge`) — asymetria kosztu w Fazie 3 (wiatr, elewacja);
+  symetria dystansu w Fazie 1 to własność budowniczego grafu
+- ✅ `c_stop` w polityce routingu, nie w krawędzi — krawędź = fakt fizyczny, kara = parametr
+  funkcji celu
+- ✅ Jedno `L` przy budowie grafu: metadana grafu i niezmiennik „żadna krawędź > `L`”
+  (granica dopuszczalna); filtr w relaksacji dopiero przy drugim typie samolotu
+- ✅ Graf: zbiór `NodeId` + lista sąsiedztwa. Klucze sąsiedztwa = zbiór węzłów (węzeł
+  izolowany ma pustą listę), krawędź tylko do węzła z grafu, bez krawędzi równoległych,
+  głęboka kopia kolekcji; graf pusty dopuszczalny. Dostęp przez `containsNode`
+  i `outgoingEdges`. `GeoPoint` tylko u budowniczego (wróci przy A* w Fazie 2)
+- ✅ Wartości `double` (dystans, koszt): skończone, ≥ 0; `-0.0` normalizowane do `+0.0`
+  — ta sama wartość liczbowa, a `Record#equals`/`hashCode` i `Double.compare` je rozróżniają
+- ✅ `Found`: pola pochodne (`totalDistanceMeters`, `intermediateStops`) wyliczane metodami
+  — jedno źródło prawdy; łańcuch odcinków ciągły; trasa zerowa = brak odcinków i koszt 0.
+  `Unreachable` nie dopuszcza `origin == destination`. Bez `FailureReason`
+- ✅ `NodeId` spoza grafu → `IllegalArgumentException` (naruszenie kontraktu); walidacja
+  z jawnym 4xx w warstwie aplikacji
+- ✅ Testy niezmienników: jeden niezmiennik na asercję, na poprawnym obiekcie bazowym;
+  test weryfikowany przez tymczasowe usunięcie sprawdzanego warunku
+
+**Realizacja**
+- ✅ Typy domenowe z niezmiennikami + testy: `NodeId`, `RoutingCost`, `DirectedEdge`,
+  `RouteLeg`, `RoutingGraph`, `RouteResult` (`Found`, `Unreachable`)
 - ⏳ `L`: wyprowadzenie górnego ograniczenia z danych POH C172 (paliwo zużywalne, rezerwa wg
   przepisu, spalanie, prędkość przelotowa) zapisane w repo, z jawnymi założeniami (np. wiatr)
-- ⏳ Testy na małych grafach liczonych ręcznie: brak trasy, start = cel, remisy, odcinek > `L`
-  niedozwolony, trasa dłuższa niż `L` rozbita na międzylądowania
-- ⏳ Niezależna wyrocznia: brute force (wszystkie ścieżki proste) na małych grafach
-  — decyzja: testy oparte na właściwościach (nowa zależność) czy ręczne przypadki
+- ⏳ `RoutingPolicy` (`c_stop`) + Dijkstra na kolejce priorytetowej; bez Springa, bez I/O
+- ⏳ Testy na małych grafach liczonych ręcznie: brak trasy, węzeł izolowany, start = cel (bez
+  skrótu w kodzie), remisy, odcinek = `L` dopuszczony, trasa dłuższa niż `L` rozbita na
+  międzylądowania, zmiana `c_stop` odwraca decyzję, remis na granicy `c_stop`,
+  `c_stop = 0` przy węzłach współlokowanych (remis — test akceptuje oba wyniki)
+- ✅ decyzja: wyrocznia — podejście hybrydowe bez nowej zależności: ręczne grafy brzegowe
+  (czytelne testy regresyjne) + brute force (wszystkie ścieżki proste) na kilkuset małych
+  grafach (|V| ≤ 7) z deterministycznego generatora (`SplittableRandom`, stałe ziarno).
+  Asercja: zgodny wariant, odcinki trasy są krawędziami grafu, koszt przeliczony ze ścieżki
+  = koszt zwrócony = minimum z brute force; wyrocznia liczy koszt niezależnie od
+  `RoutingPolicy`. Wagi całkowite → porównanie ścisłe, ułamkowe → tolerancja.
+  Przy błędzie komunikat zawiera ziarno, iterację i opis grafu
+- ⏳ Wyrocznia brute force + generator grafów (grafy niespójne, start = cel,
+  `c_stop = 0` i `> 0`, niezmienniki `RoutingGraph` zachowane)
+
+**Dług**
+- 💤 `NodeId`: biała lista znaków zamiast czarnej — po zbadaniu snapshotu (etap 2)
+- 💤 Identyczna walidacja w `DirectedEdge` i `RouteLeg` — świadoma (różne powody zmian);
+  wspólny walidator, gdy pojawi się trzecie powtórzenie
+- 💤 Testy oparte na właściwościach (np. jqwik, shrinking) — Faza 2 (geometria stref);
+    przed dodaniem sprawdzić zgodność z JUnit 6
+
+**Lekcje**
+- Test, który przechodzi z błędnego powodu, jest gorszy niż brak testu: sam typ wyjątku nie
+  mówi, która gałąź rzuciła. Jeden niezmiennik na asercję + sprawdzenie przez zepsucie kodu
+- `0.0 == -0.0` jest prawdą (IEEE 754), ale `Record#equals` i `Double.compare` rozróżniają
+  oba zera; normalizacja bez komentarza wygląda jak martwy kod
 
 ### Etap 2 — Dane lotnisk i endpoint trasy (1a) ⏳
-- ✅ ograniczony region ponieważ naiwna budowa krawędzi O(n²) nie skaluje się bez struktur przestrzennych z Fazy 2, 
-- ✅ filtr węzłów - lotniska czynne i dostępne dla samolotu lądowego (C172), czyli bez heliportów, baz wodnych i lotnisk zamkniętych.
-- ✅ METAR jako atrybut węzła - realizm (GA ląduje też na lotniskach bez METAR), wymuszona obsługa „brak danych pogodowych”, a do tego budowa grafu nie zależy od listy stacji serwisu weather.
+- ✅ Ograniczony region — naiwna budowa krawędzi O(n²) nie skaluje się bez struktur
+  przestrzennych z Fazy 2
+- ✅ Filtr węzłów — lotniska czynne i dostępne dla samolotu lądowego (C172), czyli bez
+  heliportów, baz wodnych i lotnisk zamkniętych
+- ✅ METAR jako atrybut lotniska (ma stację / nie ma) — realizm (GA ląduje też na lotniskach
+  bez METAR), wymuszona obsługa „brak danych pogodowych”, budowa grafu nie zależy od listy
+  stacji serwisu `weather`
+- ✅ Brak trasy i trasa zerowa zwracają 200 z jawnym wynikiem w ciele; 4xx tylko dla
+  rzeczywistych błędów klienta
+- ✅ `Airport`: brak ICAO jako komponent `null` (wariant b) + osobna metoda zwracająca
+  `Optional` pod inną nazwą; koszt: publiczny akcesor nadal może zwrócić `null`
+- ⏳ decyzja: adnotacje JSpecify (`@NullMarked`/`@Nullable`) dla `Airport`
 - ⏳ decyzja: region
 - ⏳ decyzja: źródło (OurAirports / inne)
-- ⏳ pobieranie wyłącznie przez zaufany kanał (TLS bez wyjątków, bez przeklikanych ostrzeżeń) — dotyczy też skryptu snapshotu.
+- ⏳ Pobieranie wyłącznie przez zaufany kanał (TLS bez wyjątków, bez przeklikanych ostrzeżeń)
+  — dotyczy też skryptu snapshotu
 - ⏳ Snapshot danych w repo + skrypt, który go odtwarzalnie wytwarza (data/wersja snapshotu)
+- ⏳ Diagnostyka importu: pary o identycznych współrzędnych (jakie to obiekty, co z nimi);
+  identyfikatory z białymi znakami w środku i znakami sterującymi (przesłanka do białej
+  listy `NodeId`)
 - ⏳ Ładowanie przy starcie, walidacja fail-fast (duplikaty identyfikatorów, współrzędne
   przez `GeoPoint`)
 - ⏳ Budowa krawędzi: koszt naiwny O(n²) — pomiar czasu startu dla wybranego regionu
 - ⏳ `L` z konfiguracji, walidowane przy starcie (bez stałej w kodzie)
-- ⏳ decyzja: kontrakt endpointu (wejście po identyfikatorach czy współrzędnych), statusy dla
-  nieznanego punktu i braku trasy; kształt, który nie blokuje przyszłego zasobu `/routes`
+- ⏳ decyzja: kontrakt endpointu (wejście po identyfikatorach czy współrzędnych), status dla
+  nieznanego punktu; kształt, który nie blokuje przyszłego zasobu `/routes`
 - ⏳ Testy `@WebMvcTest` + test ładowania danych
 
 ### Etap 3 — Serwis `weather` jako zaślepka (1b) ⏳
